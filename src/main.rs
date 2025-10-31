@@ -79,6 +79,7 @@ struct AppState {
 // Get configuration for Indian languages
 fn get_indian_language_config(lang: &str) -> Option<IndianLanguageConfig> {
     match lang.to_lowercase().as_str() {
+        // ========== EXISTING LANGUAGES (PROVEN) ==========
         "hindi" => Some(IndianLanguageConfig {
             temperature: 0.03,
             n_predict: 400,
@@ -163,6 +164,118 @@ fn get_indian_language_config(lang: &str) -> Option<IndianLanguageConfig> {
             native_name: "اردو".to_string(),
             script_complexity: 8,
         }),
+
+        // ========== NEW SCHEDULED LANGUAGES ==========
+        "nepali" => Some(IndianLanguageConfig {
+            temperature: 0.03,
+            n_predict: 420,
+            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            native_name: "नेपाली".to_string(),
+            script_complexity: 6, // Similar to Hindi
+        }),
+        "sanskrit" => Some(IndianLanguageConfig {
+            temperature: 0.02,
+            n_predict: 600,
+            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            native_name: "संस्कृतम्".to_string(),
+            script_complexity: 8, // Complex classical language
+        }),
+        "sindhi" => Some(IndianLanguageConfig {
+            temperature: 0.03,
+            n_predict: 450,
+            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            native_name: "सिन्धी".to_string(),
+            script_complexity: 7,
+        }),
+        "konkani" => Some(IndianLanguageConfig {
+            temperature: 0.01,  // ← Much lower (was 0.03)
+            n_predict: 200,     // ← Much shorter (was 420) 
+            stop_words: vec![
+                "\\n\\n".to_string(), 
+                "English:".to_string(), 
+                "Translation:".to_string(),
+                "Konkani:".to_string(),     // ← NEW: Stop when it says "Konkani:"
+                "(".to_string(),            // ← NEW: Stop at opening parenthesis
+                "\"(".to_string(),          // ← NEW: Stop at quote-parenthesis
+                "actually".to_string(),     // ← NEW: Stop explanatory words
+                "means".to_string(),        // ← NEW: Stop explanatory words
+            ],
+            native_name: "कोंकणी".to_string(),
+            script_complexity: 6,
+        }),
+        "maithili" => Some(IndianLanguageConfig {
+            temperature: 0.03,
+            n_predict: 450,
+            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            native_name: "मैथिली".to_string(),
+            script_complexity: 6,
+        }),
+        "manipuri" | "meitei" => Some(IndianLanguageConfig {
+            temperature: 0.02,
+            n_predict: 550,
+            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            native_name: "ꯃꯤꯇꯩ ꯃꯌꯦꯛ".to_string(),
+            script_complexity: 9, // Unique Meitei script
+        }),
+        "kashmiri" => Some(IndianLanguageConfig {
+            temperature: 0.03,
+            n_predict: 500,
+            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            native_name: "کٲشِر".to_string(),
+            script_complexity: 8, // Arabic-based script
+        }),
+        "dogri" => Some(IndianLanguageConfig {
+            temperature: 0.03,
+            n_predict: 420,
+            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            native_name: "डोगरी".to_string(),
+            script_complexity: 6,
+        }),
+        "santali" => Some(IndianLanguageConfig {
+            temperature: 0.03,
+            n_predict: 500,
+            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            native_name: "ᱥᱟᱱᱛᱟᱲᱤ".to_string(),
+            script_complexity: 8, // Ol Chiki script
+        }),
+        "bodo" => Some(IndianLanguageConfig {
+            temperature: 0.03,
+            n_predict: 450,
+            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            native_name: "बर'".to_string(),
+            script_complexity: 6,
+        }),
+
+        // ========== BONUS LANGUAGES (HIGH VALUE) ==========
+        "bhojpuri" => Some(IndianLanguageConfig {
+            temperature: 0.03,
+            n_predict: 400,
+            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            native_name: "भोजपुरी".to_string(),
+            script_complexity: 5,
+        }),
+        "magahi" => Some(IndianLanguageConfig {
+            temperature: 0.03,
+            n_predict: 420,
+            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            native_name: "मगही".to_string(),
+            script_complexity: 5,
+        }),
+        "awadhi" => Some(IndianLanguageConfig {
+            temperature: 0.03,
+            n_predict: 400,
+            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            native_name: "अवधी".to_string(),
+            script_complexity: 5,
+        }),
+        "rajasthani" => Some(IndianLanguageConfig {
+            temperature: 0.03,
+            n_predict: 420,
+            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            native_name: "राजस्थानी".to_string(),
+            script_complexity: 6,
+        }),
+
         _ => None,
     }
 }

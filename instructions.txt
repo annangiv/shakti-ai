@@ -32,20 +32,11 @@ Test:
   curl -X POST http://localhost:8080/translate \
   -H "Content-Type: application/json" \
   -d '{
-    "text": "Our gastroenterology unit performs endoscopic retrograde cholangiopancreatography (ERCP) and percutaneous transhepatic cholangiography for biliary tract disorders.",
+    "text": "Dissolve one tablet in water and drink on an empty stomach 30 minutes before breakfast. Wait at least 2 hours before taking antacids or other medications.",
     "target_langs": [
-      "Hindi",
-      "Bengali", 
-      "Telugu",
-      "Tamil",
-      "Marathi",
-      "Gujarati",
-      "Kannada",
-      "Malayalam",
-      "Punjabi",
-      "Urdu",
-      "Odia",
-      "Assamese"
+      "Hindi", "Bengali", "Telugu", "Tamil", "Marathi", 
+      "Gujarati", "Kannada", "Malayalam", "Punjabi", "Urdu", 
+      "Odia", "Assamese", "Nepali", "Maithili", "Bhojpuri"
     ]
   }'
 
