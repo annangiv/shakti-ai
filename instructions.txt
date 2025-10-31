@@ -1,0 +1,89 @@
+# Install dependencies
+sudo dnf install -y clang cmake git openblas-devel openblas-threads libomp-devel
+
+# Build llama.cpp
+cd llama.cpp
+mkdir build && cd build
+
+cmake .. \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER=clang \
+    -DCMAKE_CXX_COMPILER=clang++ \
+    -DCMAKE_C_FLAGS="-march=native -mtune=native -ffast-math -funroll-loops -flto -fno-math-errno" \
+    -DCMAKE_CXX_FLAGS="${CMAKE_C_FLAGS}" \
+    -DGGML_NATIVE=ON \
+    -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_AVX512=ON \
+    -DGGML_FMA=ON \
+    -DGGML_OPENMP=ON \
+    -DGGML_THREADS=ON \
+    -DGGML_BLAS=ON -DGGML_BLAS_VENDOR=OpenBLAS \
+    -DGGML_TENSOR_SPLIT=ON \
+    -DGGML_LTO=ON
+
+cmake --build . --config Release -j$(nproc)
+
+Test: 
+
+"Our emergency department provides 24/7 care for urgent medical conditions, including heart attacks, strokes, and serious injuries."
+"Our orthopedic surgery department specializes in joint replacement, arthroscopic procedures, and trauma surgery using minimally invasive techniques."
+"Our gastroenterology unit performs endoscopic retrograde cholangiopancreatography (ERCP) and percutaneous transhepatic cholangiography for biliary tract disorders."
+"Our interventional neuroradiology department offers mechanical thrombectomy using stent retrievers and aspiration catheters for acute ischemic stroke management."
+
+  curl -X POST http://localhost:8080/translate \
+  -H "Content-Type: application/json" \
+  -d '{
+    "text": "Our gastroenterology unit performs endoscopic retrograde cholangiopancreatography (ERCP) and percutaneous transhepatic cholangiography for biliary tract disorders.",
+    "target_langs": [
+      "Hindi",
+      "Bengali", 
+      "Telugu",
+      "Tamil",
+      "Marathi",
+      "Gujarati",
+      "Kannada",
+      "Malayalam",
+      "Punjabi",
+      "Urdu",
+      "Odia",
+      "Assamese"
+    ]
+  }'
+
+  "Take two tablets every 8 hours after meals. Do not exceed 6 tablets in 24 hours. If you miss a dose, take it as soon as you remember, but skip it if it's almost time for your next dose."
+
+  "Take one capsule twice daily with food. Avoid alcohol while taking this medication. Contact your doctor immediately if you experience severe stomach pain, difficulty breathing, or allergic reactions."
+
+  "Dissolve one tablet in water and drink on an empty stomach 30 minutes before breakfast. Wait at least 2 hours before taking antacids or other medications."
+
+  "Apply a thin layer to the affected area twice daily. Wash hands before and after use. Do not apply to broken skin or open wounds."
+
+  curl -X POST http://localhost:8080/translate \
+  -H "Content-Type: application/json" \
+  -d '{
+    "text": "Return ONLY the JSON object (no code fences, no explanations).\n\nRules:\n- IMPORTANT: Always return the main fields (provider_name, address, etc.) in ENGLISH regardless of input language.\n- If input is in a non-English language, translate main fields to English first.\n- Include ALL translations (including original language) in the translations object.\n\n- provider_name:\n* KEEP THE ORIGINAL NAME AS PROVIDED, only perform cleaning operations\n* Remove titles (Dr., Prof.) and degrees (MD, MBBS, etc.) if present\n* Keep business terms (Store, Clinic, Hospital) if present\n* Trim extra spaces\n* DO NOT REPLACE with terms from address fields\n\n- Address components:\n* address_line1 = building number + street/road (already validated)\n* address_line2 = area/neighborhood (if present)\n* address_line3 = additional location info (if present)\n* full_address = formatted combination of lines 1,2,3 (comma-separated, skip empty lines)\n* city = main city/town; if missing, infer from context\n* state = full Indian state/UT name; if missing, infer from city\n* postal_code = 6-digit PIN as string; if invalid/missing, infer from city and state\n\n- MANDATORY: You MUST include coordinates with valid latitude and longitude values:\n* \"coordinates\": {\n    \"latitude\": [number between 8 and 37],\n    \"longitude\": [number between 68 and 97]\n    }\n* The coordinates must represent the geographic location in India\n* Use city center as base reference\n* Adjust coordinates based on area/neighborhood mentioned in the address\n* NEVER omit this field from your response\n\n- phone_numbers: parse valid 10-digit Indian numbers, remove duplicates\n\n- specializations: process as follows:\n* Start with specializations field if present\n* If specializations is empty/generic (\"doctor\") or null, infer from all available clues:\n  - Primary source: Facility type indicators in provider_name\n  - Secondary sources: address clues, department mentions, additional_info\n  - Common mappings: Dental → dentist, Eye → ophthalmology, Heart → cardiology, etc.\n* Post-process: lowercase, remove duplicates, standardize terminology\n\n- tags: extract from:\n  - Facility type, practice type, payment options, services, patient demographics, language services\n  - Post-process: lowercase, deduplicate, standardize (e.g., \"24 hours\" → \"24x7\")\n\n- translations: provide translations for:\n  - provider_name, address_line1, address_line2, address_line3, city, state, specializations, additional_info\n  - Use native script only (no romanization, no escape codes)\n  - Languages: hindi, bengali, telugu, marathi, tamil, gujarati, kannada, malayalam, odia, punjabi\n\nFINAL VALIDATION: Before returning, verify your JSON has ALL required fields, including coordinates.",
+    "provider_info": {
+      "provider_name": "Dr. Ramesh Eye & Dental Clinic",
+      "address_line1": "12 Gandhi Road",
+      "address_line2": "Near City Hospital",
+      "address_line3": "Opposite Metro Pillar 45",
+      "city": "Chennai",
+      "state": "Tamil Nadu",
+      "postal_code": "600017",
+      "phone_numbers": ["9876543210", "9876543210"],
+      "specializations": "",
+      "additional_info": "Best eye and dental care in the area. Accepts insurance and offers 24-hour emergency services."
+    },
+    "target_langs": [
+      "Hindi",
+      "Bengali",
+      "Telugu",
+      "Marathi",
+      "Tamil",
+      "Gujarati",
+      "Kannada",
+      "Malayalam",
+      "Odia",
+      "Punjabi",
+      "Urdu"
+    ]
+  }'
