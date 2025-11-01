@@ -29,14 +29,12 @@ Test:
 "Our gastroenterology unit performs endoscopic retrograde cholangiopancreatography (ERCP) and percutaneous transhepatic cholangiography for biliary tract disorders."
 "Our interventional neuroradiology department offers mechanical thrombectomy using stent retrievers and aspiration catheters for acute ischemic stroke management."
 
-  curl -X POST http://localhost:8080/translate \
-  -H "Content-Type: application/json" \
-  -d '{
-    "text": "Dissolve one tablet in water and drink on an empty stomach 30 minutes before breakfast. Wait at least 2 hours before taking antacids or other medications.",
+    curl -X POST http://localhost:8080/translate   -H "Content-Type: application/json"   -d '{
+    "text": "Take one capsule twice daily with food. Avoid alcohol while taking this medication. Contact your doctor immediately if you experience severe stomach pain, difficulty breathing, or allergic reactions.",
     "target_langs": [
       "Hindi", "Bengali", "Telugu", "Tamil", "Marathi", 
       "Gujarati", "Kannada", "Malayalam", "Punjabi", "Urdu", 
-      "Odia", "Assamese", "Nepali", "Maithili", "Bhojpuri"
+      "Assamese", "Nepali"
     ]
   }'
 
