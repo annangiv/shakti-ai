@@ -1,0 +1,26 @@
+services:
+  shakti-ai:
+    build: .
+    container_name: shakti-ai
+    ports:
+      - "8080:8080"
+    volumes:
+      # Persist models to avoid re-downloading
+      - ./models:/app/models
+      # Persist database changes
+      - ./languages.db:/app/languages.db
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s  # Give time for model download + startup
+    deploy:
+      resources:
+        limits:
+          memory: 12G
+        reservations:
+          memory: 8G
+    environment:
+      - RUST_LOG=info
