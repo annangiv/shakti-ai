@@ -1,0 +1,73 @@
+# Rust build artifacts
+target/
+**/*.rs.bk
+*.pdb
+
+# IDE files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Git
+.git/
+.gitignore
+.gitattributes
+
+# Documentation
+*.md
+!README.md
+docs/
+examples/
+
+# CI/CD
+.github/
+.gitlab-ci.yml
+.travis.yml
+
+# Docker
+Dockerfile*
+docker-compose*.yml
+.dockerignore
+
+# Logs
+*.log
+logs/
+
+# Test files
+tests/
+test_data/
+
+# Environment files
+.env
+.env.*
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+
+# Large model files (should be mounted as volume)
+# Uncomment if you don't want models in the image
+# models/*.gguf
+
+# Database (should be mounted as volume)
+*.db
+*.db-shm
+*.db-wal
+
+# Node modules (if you add a frontend later)
+node_modules/
+
+# Python cache (if you add Python scripts)
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Backup files
+*.bak
+*.backup
+*~

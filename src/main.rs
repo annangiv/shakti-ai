@@ -1,11 +1,16 @@
-use actix_web::{post, web, App, HttpServer, Responder};
+use actix_web::{post, web, App, HttpResponse, HttpServer, Responder};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock, Semaphore};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
+use tracing::{error, info, warn};
+
+// ============================================================================
+// REQUEST/RESPONSE TYPES
+// ============================================================================
 
 #[derive(Deserialize)]
 struct TranslateRequest {
@@ -16,6 +21,15 @@ struct TranslateRequest {
 #[derive(Serialize)]
 struct TranslateResponse {
     translations: HashMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warnings: Option<Vec<String>>,
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: String,
+    supported_languages: Vec<String>,
+    cache_size: usize,
 }
 
 #[derive(Serialize)]
@@ -27,140 +41,246 @@ struct LlamaRequest {
     stream: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 struct LlamaResponse {
     content: String,
+    #[serde(default)]
+    tokens_predicted: Option<i32>,
 }
 
-// Indian language configuration
-#[derive(Clone)]
+#[derive(Serialize)]
+struct ErrorResponse {
+    error: String,
+    details: Option<String>,
+}
+
+// ============================================================================
+// CONFIGURATION TYPES
+// ============================================================================
+
+#[derive(Clone, Debug)]
 struct IndianLanguageConfig {
     temperature: f32,
     n_predict: i32,
     stop_words: Vec<String>,
     native_name: String,
-    script_complexity: u8, // 1-10 scale for processing difficulty
+    script_complexity: u8,
 }
 
-// Translation cache
+// ============================================================================
+// TRANSLATION CACHE WITH SIZE LIMIT
+// ============================================================================
+
 struct TranslationCache {
-    cache: RwLock<HashMap<String, String>>,
+    cache: RwLock<HashMap<String, CacheEntry>>,
+    max_entries: usize,
+}
+
+#[derive(Clone)]
+struct CacheEntry {
+    translation: String,
+    timestamp: std::time::Instant,
 }
 
 impl TranslationCache {
-    fn new() -> Self {
+    fn new(max_entries: usize) -> Self {
         Self {
             cache: RwLock::new(HashMap::new()),
+            max_entries,
         }
     }
-    
+
     fn cache_key(text: &str, lang: &str) -> String {
         format!("{}:{}", text.trim().to_lowercase(), lang.to_lowercase())
     }
-    
+
     async fn get(&self, text: &str, lang: &str) -> Option<String> {
         let cache = self.cache.read().await;
-        cache.get(&Self::cache_key(text, lang)).cloned()
+        cache.get(&Self::cache_key(text, lang)).map(|entry| entry.translation.clone())
     }
-    
+
     async fn set(&self, text: &str, lang: &str, translation: &str) {
         let mut cache = self.cache.write().await;
-        cache.insert(Self::cache_key(text, lang), translation.to_string());
+        
+        // Evict oldest entries if cache is full
+        if cache.len() >= self.max_entries {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.timestamp)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+                info!("Cache eviction: removed oldest entry");
+            }
+        }
+
+        cache.insert(
+            Self::cache_key(text, lang),
+            CacheEntry {
+                translation: translation.to_string(),
+                timestamp: std::time::Instant::now(),
+            },
+        );
+    }
+
+    async fn size(&self) -> usize {
+        self.cache.read().await.len()
+    }
+
+    async fn clear(&self) {
+        self.cache.write().await.clear();
+        info!("Cache cleared");
     }
 }
 
-// Application state
+// ============================================================================
+// APPLICATION STATE
+// ============================================================================
+
 struct AppState {
     llama_server: Arc<Mutex<Option<Child>>>,
     request_semaphore: Arc<Semaphore>,
     translation_cache: Arc<TranslationCache>,
+    http_client: reqwest::Client,
+    server_url: String,
 }
 
-// Get configuration for Indian languages
+// ============================================================================
+// LANGUAGE CONFIGURATION
+// ============================================================================
+
 fn get_indian_language_config(lang: &str) -> Option<IndianLanguageConfig> {
     match lang.to_lowercase().as_str() {
         // ========== EXISTING LANGUAGES (PROVEN) ==========
         "hindi" => Some(IndianLanguageConfig {
             temperature: 0.03,
             n_predict: 400,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "हिंदी".to_string(),
             script_complexity: 6,
         }),
         "bengali" => Some(IndianLanguageConfig {
             temperature: 0.04,
             n_predict: 450,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "বাংলা".to_string(),
             script_complexity: 7,
         }),
         "telugu" => Some(IndianLanguageConfig {
             temperature: 0.02,
             n_predict: 500,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "తెలుగు".to_string(),
             script_complexity: 8,
         }),
         "marathi" => Some(IndianLanguageConfig {
             temperature: 0.03,
             n_predict: 400,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "मराठी".to_string(),
             script_complexity: 6,
         }),
         "tamil" => Some(IndianLanguageConfig {
             temperature: 0.02,
             n_predict: 500,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "தமிழ்".to_string(),
             script_complexity: 9,
         }),
         "gujarati" => Some(IndianLanguageConfig {
             temperature: 0.03,
             n_predict: 420,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "ગુજરાતી".to_string(),
             script_complexity: 6,
         }),
         "kannada" => Some(IndianLanguageConfig {
             temperature: 0.03,
             n_predict: 480,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "ಕನ್ನಡ".to_string(),
             script_complexity: 8,
         }),
         "malayalam" => Some(IndianLanguageConfig {
             temperature: 0.02,
             n_predict: 520,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "മലയാളം".to_string(),
             script_complexity: 9,
         }),
         "punjabi" => Some(IndianLanguageConfig {
             temperature: 0.03,
             n_predict: 400,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "ਪੰਜਾਬੀ".to_string(),
             script_complexity: 5,
         }),
         "odia" | "oriya" => Some(IndianLanguageConfig {
             temperature: 0.02,
             n_predict: 600,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "ଓଡ଼ିଆ".to_string(),
             script_complexity: 7,
         }),
         "assamese" => Some(IndianLanguageConfig {
             temperature: 0.02,
             n_predict: 600,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "অসমীয়া".to_string(),
             script_complexity: 7,
         }),
         "urdu" => Some(IndianLanguageConfig {
             temperature: 0.03,
             n_predict: 500,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "اردو".to_string(),
             script_complexity: 8,
         }),
@@ -169,36 +289,48 @@ fn get_indian_language_config(lang: &str) -> Option<IndianLanguageConfig> {
         "nepali" => Some(IndianLanguageConfig {
             temperature: 0.03,
             n_predict: 420,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "नेपाली".to_string(),
-            script_complexity: 6, // Similar to Hindi
+            script_complexity: 6,
         }),
         "sanskrit" => Some(IndianLanguageConfig {
             temperature: 0.02,
             n_predict: 600,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "संस्कृतम्".to_string(),
-            script_complexity: 8, // Complex classical language
+            script_complexity: 8,
         }),
         "sindhi" => Some(IndianLanguageConfig {
             temperature: 0.03,
             n_predict: 450,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "सिन्धी".to_string(),
             script_complexity: 7,
         }),
         "konkani" => Some(IndianLanguageConfig {
-            temperature: 0.01,  // ← Much lower (was 0.03)
-            n_predict: 200,     // ← Much shorter (was 420) 
+            temperature: 0.01,
+            n_predict: 200,
             stop_words: vec![
-                "\\n\\n".to_string(), 
-                "English:".to_string(), 
+                "\\n\\n".to_string(),
+                "English:".to_string(),
                 "Translation:".to_string(),
-                "Konkani:".to_string(),     // ← NEW: Stop when it says "Konkani:"
-                "(".to_string(),            // ← NEW: Stop at opening parenthesis
-                "\"(".to_string(),          // ← NEW: Stop at quote-parenthesis
-                "actually".to_string(),     // ← NEW: Stop explanatory words
-                "means".to_string(),        // ← NEW: Stop explanatory words
+                "Konkani:".to_string(),
+                "(".to_string(),
+                "\"(".to_string(),
+                "actually".to_string(),
+                "means".to_string(),
             ],
             native_name: "कोंकणी".to_string(),
             script_complexity: 6,
@@ -206,42 +338,66 @@ fn get_indian_language_config(lang: &str) -> Option<IndianLanguageConfig> {
         "maithili" => Some(IndianLanguageConfig {
             temperature: 0.03,
             n_predict: 450,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "मैथिली".to_string(),
             script_complexity: 6,
         }),
         "manipuri" | "meitei" => Some(IndianLanguageConfig {
             temperature: 0.02,
             n_predict: 550,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "ꯃꯤꯇꯩ ꯃꯌꯦꯛ".to_string(),
-            script_complexity: 9, // Unique Meitei script
+            script_complexity: 9,
         }),
         "kashmiri" => Some(IndianLanguageConfig {
             temperature: 0.03,
             n_predict: 500,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "کٲشِر".to_string(),
-            script_complexity: 8, // Arabic-based script
+            script_complexity: 8,
         }),
         "dogri" => Some(IndianLanguageConfig {
             temperature: 0.03,
             n_predict: 420,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "डोगरी".to_string(),
             script_complexity: 6,
         }),
         "santali" => Some(IndianLanguageConfig {
             temperature: 0.03,
             n_predict: 500,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "ᱥᱟᱱᱛᱟᱲᱤ".to_string(),
-            script_complexity: 8, // Ol Chiki script
+            script_complexity: 8,
         }),
         "bodo" => Some(IndianLanguageConfig {
             temperature: 0.03,
             n_predict: 450,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "बर'".to_string(),
             script_complexity: 6,
         }),
@@ -250,28 +406,44 @@ fn get_indian_language_config(lang: &str) -> Option<IndianLanguageConfig> {
         "bhojpuri" => Some(IndianLanguageConfig {
             temperature: 0.03,
             n_predict: 400,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "भोजपुरी".to_string(),
             script_complexity: 5,
         }),
         "magahi" => Some(IndianLanguageConfig {
             temperature: 0.03,
             n_predict: 420,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "मगही".to_string(),
             script_complexity: 5,
         }),
         "awadhi" => Some(IndianLanguageConfig {
             temperature: 0.03,
             n_predict: 400,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "अवधी".to_string(),
             script_complexity: 5,
         }),
         "rajasthani" => Some(IndianLanguageConfig {
             temperature: 0.03,
             n_predict: 420,
-            stop_words: vec!["\n\n".to_string(), "English:".to_string(), "Translation:".to_string()],
+            stop_words: vec![
+                "\n\n".to_string(),
+                "English:".to_string(),
+                "Translation:".to_string(),
+            ],
             native_name: "राजस्थानी".to_string(),
             script_complexity: 6,
         }),
@@ -280,7 +452,22 @@ fn get_indian_language_config(lang: &str) -> Option<IndianLanguageConfig> {
     }
 }
 
-// Create optimized prompts for Indian languages
+fn get_all_supported_languages() -> Vec<String> {
+    vec![
+        "hindi", "bengali", "telugu", "marathi", "tamil", "gujarati", "kannada",
+        "malayalam", "punjabi", "odia", "assamese", "urdu", "nepali", "sanskrit",
+        "sindhi", "konkani", "maithili", "manipuri", "kashmiri", "dogri", "santali",
+        "bodo", "bhojpuri", "magahi", "awadhi", "rajasthani",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+// ============================================================================
+// PROMPT GENERATION
+// ============================================================================
+
 fn create_indian_language_prompt(text: &str, target_lang: &str, config: &IndianLanguageConfig) -> String {
     format!(
         "Translate this English text to {}: \"{}\"\n\n{}:",
@@ -288,14 +475,16 @@ fn create_indian_language_prompt(text: &str, target_lang: &str, config: &IndianL
     )
 }
 
-// Enhanced cleaning specifically for Indian language translations
+// ============================================================================
+// TRANSLATION CLEANING
+// ============================================================================
+
 fn clean_indian_translation(text: String, target_lang: &str, config: &IndianLanguageConfig) -> String {
     let mut cleaned = text.trim().to_string();
 
     let target_lang_prefix = format!("{}:", target_lang);
     let native_name_prefix = format!("{}:", config.native_name);
 
-    // Remove common prefixes that models add
     let prefixes_to_remove = vec![
         "We need to translate",
         "The translation is",
@@ -332,7 +521,7 @@ fn clean_indian_translation(text: String, target_lang: &str, config: &IndianLang
         }
     }
 
-    // Remove everything after the first occurrence of "English text" or similar patterns
+    // Remove everything after the first occurrence of stop patterns
     let stop_patterns = vec![
         "English text:",
         "The English text:",
@@ -352,235 +541,506 @@ fn clean_indian_translation(text: String, target_lang: &str, config: &IndianLang
 
     // Clean up quotes and extra punctuation
     cleaned = cleaned.trim_matches('"').trim_matches('\'').trim().to_string();
-    
+
     // Take only the first line if there are multiple lines
     if let Some(first_line) = cleaned.lines().next() {
         cleaned = first_line.trim().to_string();
     }
 
-    // Remove any remaining artifacts
-    if cleaned.is_empty() || cleaned.len() < 5 {
+    // Validate result
+    if cleaned.is_empty() || cleaned.len() < 3 {
+        warn!("Translation too short for {}: '{}'", target_lang, cleaned);
         return format!("Error: Translation failed for {}", target_lang);
     }
 
     cleaned
 }
 
+// ============================================================================
+// TRANSLATION LOGIC
+// ============================================================================
+
+async fn translate_single_language(
+    text: String,
+    lang: String,
+    client: reqwest::Client,
+    semaphore: Arc<Semaphore>,
+    cache: Arc<TranslationCache>,
+    server_url: String,
+) -> (String, String) {
+    // Check cache first
+    if let Some(cached_translation) = cache.get(&text, &lang).await {
+        let config = get_indian_language_config(&lang).unwrap();
+        info!(
+            "Cache hit for {} ({})",
+            lang, config.native_name
+        );
+        return (lang, cached_translation);
+    }
+
+    let config = match get_indian_language_config(&lang) {
+        Some(c) => c,
+        None => {
+            error!("No config found for language: {}", lang);
+            return (lang.clone(), format!("Error: Unsupported language {}", lang));
+        }
+    };
+
+    // Acquire semaphore
+    let _permit = match timeout(Duration::from_secs(60), semaphore.acquire()).await {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(e)) => {
+            error!("Semaphore acquisition error for {}: {}", lang, e);
+            return (lang.clone(), format!("Error: Service overloaded"));
+        }
+        Err(_) => {
+            error!("Semaphore acquisition timeout for {}", lang);
+            return (lang.clone(), format!("Error: Request timeout"));
+        }
+    };
+
+    info!(
+        "Processing {} ({}) - complexity: {}/10",
+        lang, config.native_name, config.script_complexity
+    );
+
+    let prompt = create_indian_language_prompt(&text, &lang, &config);
+
+    let llama_req = LlamaRequest {
+        prompt,
+        temperature: config.temperature,
+        n_predict: config.n_predict,
+        stop: config.stop_words.clone(),
+        stream: false,
+    };
+
+    // Make request with timeout
+    let result = match timeout(
+        Duration::from_secs(120),
+        client
+            .post(format!("{}/completion", server_url))
+            .json(&llama_req)
+            .send(),
+    )
+    .await
+    {
+        Ok(Ok(response)) => {
+            if !response.status().is_success() {
+                error!(
+                    "Llama server returned error status {} for {}",
+                    response.status(),
+                    lang
+                );
+                return (
+                    lang.clone(),
+                    format!("Error: Server returned status {}", response.status()),
+                );
+            }
+
+            match response.json::<LlamaResponse>().await {
+                Ok(result) => {
+                    info!("Raw response for {}: {:?}", lang, result);
+                    let cleaned = clean_indian_translation(result.content, &lang, &config);
+
+                    // Only cache non-error results
+                    if !cleaned.starts_with("Error:") && !cleaned.is_empty() {
+                        cache.set(&text, &lang, &cleaned).await;
+                    }
+
+                    info!("Completed {} ({}) translation", lang, config.native_name);
+                    (lang, cleaned)
+                }
+                Err(e) => {
+                    error!("Failed to parse response for {}: {}", lang, e);
+                    (
+                        lang.clone(),
+                        format!("Error: Failed to parse response"),
+                    )
+                }
+            }
+        }
+        Ok(Err(e)) => {
+            error!("Request failed for {}: {}", lang, e);
+            (lang.clone(), format!("Error: Network request failed"))
+        }
+        Err(_) => {
+            error!("Request timeout for {}", lang);
+            (lang.clone(), format!("Error: Request timeout"))
+        }
+    };
+
+    result
+}
+
+// ============================================================================
+// HTTP HANDLERS
+// ============================================================================
+
 #[post("/translate")]
-async fn translate(
-    req: web::Json<TranslateRequest>,
-    data: web::Data<AppState>
-) -> impl Responder {
+async fn translate(req: web::Json<TranslateRequest>, data: web::Data<AppState>) -> impl Responder {
     let start = std::time::Instant::now();
-    println!("🟢 Starting Indian language translation for {} languages", req.target_langs.len());
-    
-    // Validate that all requested languages are supported Indian languages
+
+    // Input validation
+    if req.text.trim().is_empty() {
+        warn!("Empty text received in translation request");
+        return HttpResponse::BadRequest().json(ErrorResponse {
+            error: "Text cannot be empty".to_string(),
+            details: None,
+        });
+    }
+
+    if req.text.len() > 10000 {
+        warn!("Text too long: {} characters", req.text.len());
+        return HttpResponse::BadRequest().json(ErrorResponse {
+            error: "Text too long".to_string(),
+            details: Some("Maximum 10,000 characters allowed".to_string()),
+        });
+    }
+
+    if req.target_langs.is_empty() {
+        warn!("No target languages specified");
+        return HttpResponse::BadRequest().json(ErrorResponse {
+            error: "No target languages specified".to_string(),
+            details: None,
+        });
+    }
+
+    if req.target_langs.len() > 10 {
+        warn!("Too many languages requested: {}", req.target_langs.len());
+        return HttpResponse::BadRequest().json(ErrorResponse {
+            error: "Too many languages".to_string(),
+            details: Some("Maximum 10 languages per request".to_string()),
+        });
+    }
+
+    info!(
+        "Starting translation for {} languages",
+        req.target_langs.len()
+    );
+
+    // Validate supported languages
     let mut unsupported_langs = Vec::new();
+    let mut valid_langs = Vec::new();
+
     for lang in &req.target_langs {
         if get_indian_language_config(lang).is_none() {
             unsupported_langs.push(lang.clone());
+        } else {
+            valid_langs.push(lang.clone());
         }
     }
-    
+
     if !unsupported_langs.is_empty() {
-        println!("❌ Unsupported languages: {:?}", unsupported_langs);
-        return web::Json(TranslateResponse {
-            translations: unsupported_langs.into_iter()
-                .map(|lang| (lang.clone(), format!("Error: {} is not a supported Indian language", lang)))
-                .collect(),
+        warn!("Unsupported languages requested: {:?}", unsupported_langs);
+    }
+
+    // If all languages are unsupported, return error
+    if valid_langs.is_empty() {
+        return HttpResponse::BadRequest().json(ErrorResponse {
+            error: "No supported languages in request".to_string(),
+            details: Some(format!(
+                "Unsupported: {}. See /health for supported languages.",
+                unsupported_langs.join(", ")
+            )),
         });
     }
-    
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(200)) // Generous timeout for complex Indian scripts
-        .build()
-        .unwrap();
-    
+
+    // Create translation tasks
     let mut tasks = Vec::new();
-    
-    for lang in &req.target_langs {
+
+    for lang in valid_langs {
         let text_clone = req.text.clone();
         let lang_clone = lang.clone();
-        let client_clone = client.clone();
+        let client_clone = data.http_client.clone();
         let semaphore = data.request_semaphore.clone();
         let cache = data.translation_cache.clone();
-        
+        let server_url = data.server_url.clone();
+
         let task = tokio::spawn(async move {
-            // Check cache first
-            if let Some(cached_translation) = cache.get(&text_clone, &lang_clone).await {
-                println!("💾 Cache hit for {} ({})", lang_clone, get_indian_language_config(&lang_clone).unwrap().native_name);
-                return (lang_clone, cached_translation);
-            }
-            
-            let config = get_indian_language_config(&lang_clone).unwrap();
-            
-            // Acquire semaphore - more complex scripts get priority
-            let _permit = semaphore.acquire().await.unwrap();
-            println!("🔄 Processing {} ({}) - complexity: {}/10", 
-                lang_clone, config.native_name, config.script_complexity);
-            
-            let prompt = create_indian_language_prompt(&text_clone, &lang_clone, &config);
-            
-            let llama_req = LlamaRequest {
-                prompt,
-                temperature: config.temperature,
-                n_predict: std::cmp::min(config.n_predict, 200),
-                stop: config.stop_words.clone(),
-                stream: false,
-            };
-            
-            match client_clone
-                .post("http://localhost:8081/completion")
-                .json(&llama_req)
-                .send()
-                .await
-            {
-                Ok(response) => {
-                    match response.json::<LlamaResponse>().await {
-                        Ok(result) => {
-                            let cleaned = clean_indian_translation(result.content, &lang_clone, &config);
-                            
-                            // Only cache non-error results
-                            if !cleaned.starts_with("Error:") && !cleaned.is_empty() {
-                                cache.set(&text_clone, &lang_clone, &cleaned).await;
-                            }
-                            
-                            println!("✅ Completed {} ({}) translation", lang_clone, config.native_name);
-                            (lang_clone.clone(), cleaned)
-                        }
-                        Err(e) => {
-                            println!("❌ Failed to parse response for {}: {}", lang_clone, e);
-                            let error_msg = format!("Error: Failed to parse response for {}", lang_clone);
-                            (lang_clone, error_msg)
-                        }
-                    }
-                }
-                Err(e) => {
-                    println!("❌ Request failed for {}: {}", lang_clone, e);
-                    let error_msg = format!("Error: Request failed for {}", lang_clone);
-                    (lang_clone, error_msg)
-                }
-            }
+            translate_single_language(
+                text_clone,
+                lang_clone,
+                client_clone,
+                semaphore,
+                cache,
+                server_url,
+            )
+            .await
         });
-        
+
         tasks.push(task);
     }
-    
+
+    // Collect results
     let mut results = HashMap::new();
+    let mut warnings = Vec::new();
+
     for task in tasks {
         match task.await {
             Ok((lang, translation)) => {
+                if translation.starts_with("Error:") {
+                    warnings.push(format!("{}: {}", lang, translation));
+                }
                 results.insert(lang, translation);
             }
             Err(e) => {
-                println!("❌ Task failed: {}", e);
+                error!("Task panicked: {}", e);
+                warnings.push(format!("Internal error occurred"));
             }
         }
     }
-    
+
+    // Add unsupported language errors to results
+    for lang in unsupported_langs {
+        results.insert(
+            lang.clone(),
+            format!("Error: {} is not a supported language", lang),
+        );
+    }
+
     let duration = start.elapsed();
-    println!("🏁 Completed {} Indian language translations in {:?}", req.target_langs.len(), duration);
-    
-    web::Json(TranslateResponse { translations: results })
+    info!(
+        "Completed {} translations in {:?}",
+        req.target_langs.len(),
+        duration
+    );
+
+    let response = TranslateResponse {
+        translations: results,
+        warnings: if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings)
+        },
+    };
+
+    HttpResponse::Ok().json(response)
+}
+
+#[actix_web::get("/health")]
+async fn health(data: web::Data<AppState>) -> impl Responder {
+    let cache_size = data.translation_cache.size().await;
+
+    let response = HealthResponse {
+        status: "healthy".to_string(),
+        supported_languages: get_all_supported_languages(),
+        cache_size,
+    };
+
+    HttpResponse::Ok().json(response)
+}
+
+#[actix_web::post("/cache/clear")]
+async fn clear_cache(data: web::Data<AppState>) -> impl Responder {
+    data.translation_cache.clear().await;
+    HttpResponse::Ok().json(serde_json::json!({
+        "status": "success",
+        "message": "Cache cleared"
+    }))
+}
+
+// ============================================================================
+// LLAMA SERVER MANAGEMENT
+// ============================================================================
+
+async fn check_llama_server_health(url: &str, client: &reqwest::Client) -> bool {
+    match timeout(
+        Duration::from_secs(5),
+        client.get(format!("{}/health", url)).send(),
+    )
+    .await
+    {
+        Ok(Ok(response)) => response.status().is_success(),
+        _ => false,
+    }
 }
 
 async fn start_llama_server_for_indian_languages() -> Result<Child, std::io::Error> {
-    println!("🚀 Starting llama-server optimized for Indian languages...");
-    
-    let child = Command::new("./bin/llama-server")
+    info!("Starting llama-server optimized for Indian languages...");
+
+    // Check if model file exists
+    let model_path = "models/gpt-oss-20b-Q8_0.gguf";
+    if !std::path::Path::new(model_path).exists() {
+        error!("Model file not found: {}", model_path);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("Model file not found: {}", model_path),
+        ));
+    }
+
+    // Check if llama-server binary exists
+    let binary_path = "./build/bin/llama-server";
+    if !std::path::Path::new(binary_path).exists() {
+        error!("llama-server binary not found: {}", binary_path);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("llama-server binary not found: {}", binary_path),
+        ));
+    }
+
+    let child = Command::new(binary_path)
         .args(&[
-            "-m", "models/gpt-oss-20b-Q8_0.gguf",
-            "-t", "12",                    // CPU threads
-            "-c", "12288",                 // Large context for complex Indian scripts
-            "-n", "3072",                  // More tokens for Indian languages
-            "--host", "0.0.0.0",
-            "--port", "8081",
-            "--parallel", "5",             // Fewer parallel requests, more memory per request
+            "-m",
+            model_path,
+            "-t",
+            "12", // CPU threads
+            "-c",
+            "12288", // Large context for complex Indian scripts
+            "-n",
+            "3072", // More tokens for Indian languages
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8081",
+            "--parallel",
+            "5", // Fewer parallel requests, more memory per request
             "--cont-batching",
-            "--ctx-size", "12288",         // Large context window
-            "--batch-size", "256",         // Smaller batches for stability
-            "--cache-type-k", "f16",       // Memory optimization
-            "--cache-type-v", "f16",       // Memory optimization
-            "--rope-freq-scale", "0.5",    // Better handling of longer sequences
+            "--ctx-size",
+            "12288", // Large context window
+            "--batch-size",
+            "256", // Smaller batches for stability
+            "--cache-type-k",
+            "f16", // Memory optimization
+            "--cache-type-v",
+            "f16", // Memory optimization
+            "--rope-freq-scale",
+            "0.5", // Better handling of longer sequences
+            "--log-disable", // Disable verbose logging
         ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?;
-    
-    println!("⏳ Waiting for llama-server to initialize for Indian languages...");
-    
+
+    info!("Waiting for llama-server to initialize...");
+
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
-        .unwrap();
-        
-    for i in 1..=40 { // More time for larger context
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+
+    // Wait for server to be ready
+    for i in 1..=40 {
         sleep(Duration::from_secs(3)).await;
-        
-        match client.get("http://localhost:8081/health").send().await {
-            Ok(response) if response.status().is_success() => {
-                println!("✅ llama-server ready for Indian language processing!");
-                return Ok(child);
-            }
-            Ok(_) => {
-                println!("   Attempt {}/40: Server starting up...", i);
-            }
-            Err(_) => {
-                println!("   Attempt {}/40: Waiting for server...", i);
-            }
+
+        if check_llama_server_health("http://localhost:8081", &client).await {
+            info!("llama-server ready for Indian language processing!");
+            return Ok(child);
         }
+
+        info!("Attempt {}/40: Waiting for server...", i);
     }
-    
+
     Err(std::io::Error::new(
         std::io::ErrorKind::TimedOut,
-        "llama-server failed to start within 2 minutes"
+        "llama-server failed to start within 2 minutes",
     ))
 }
 
+// ============================================================================
+// MAIN
+// ============================================================================
+
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
-    println!("🇮🇳 Initializing Indian Languages Translation Service");
-    println!("   Supported: Hindi, Bengali, Telugu, Tamil, Marathi, Gujarati, Kannada, Malayalam, Punjabi, Odia, Assamese");
-    
-    // Start llama-server
-    let server_process = start_llama_server_for_indian_languages().await?;
-    
-    // Create shared state optimized for Indian languages
+    // Initialize tracing
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_target(false)
+        .with_thread_ids(false)
+        .with_file(false)
+        .init();
+
+    info!("🇮🇳 Initializing Indian Languages Translation Service");
+    info!(
+        "   Supported languages: {}",
+        get_all_supported_languages().join(", ")
+    );
+
+    // Start llama-server with proper error handling
+    let server_process = match start_llama_server_for_indian_languages().await {
+        Ok(process) => process,
+        Err(e) => {
+            error!("Failed to start llama-server: {}", e);
+            return Err(e);
+        }
+    };
+
+    // Create HTTP client with connection pooling
+    let http_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(10)
+        .build()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+
+    // Create shared state
     let app_state = web::Data::new(AppState {
         llama_server: Arc::new(Mutex::new(Some(server_process))),
-        request_semaphore: Arc::new(Semaphore::new(1)),
-        translation_cache: Arc::new(TranslationCache::new()),
+        request_semaphore: Arc::new(Semaphore::new(1)), // Allow 3 concurrent translations
+        translation_cache: Arc::new(TranslationCache::new(1000)), // Cache up to 1000 entries
+        http_client,
+        server_url: "http://localhost:8081".to_string(),
     });
-    
+
     let state_for_shutdown = app_state.clone();
-    
-    println!("🌐 Starting HTTP server on 0.0.0.0:8080");
-    
+
+    info!("🌐 Starting HTTP server on 0.0.0.0:8080");
+
     let http_server = HttpServer::new(move || {
         App::new()
             .app_data(app_state.clone())
+            .app_data(web::JsonConfig::default().limit(1024 * 1024)) // 1MB limit
             .service(translate)
+            .service(health)
+            .service(clear_cache)
     })
     .bind(("0.0.0.0", 8080))?
+    .workers(4) // Use 4 worker threads
+    .shutdown_timeout(30) // 30 second graceful shutdown
     .run();
-    
+
     let server_handle = http_server.handle();
     let server_task = tokio::spawn(http_server);
-    
+
+    info!("✅ Service ready! Endpoints:");
+    info!("   POST   /translate");
+    info!("   GET    /health");
+    info!("   POST   /cache/clear");
+
     // Wait for Ctrl+C
-    tokio::signal::ctrl_c().await?;
-    println!("\n🛑 Shutting down Indian Languages Translation Service...");
-    
+    match tokio::signal::ctrl_c().await {
+        Ok(_) => {
+            info!("Shutdown signal received");
+        }
+        Err(e) => {
+            error!("Error waiting for shutdown signal: {}", e);
+        }
+    }
+
+    info!("🛑 Shutting down Indian Languages Translation Service...");
+
     // Graceful shutdown
     server_handle.stop(true).await;
-    
+
     let mut llama_server = state_for_shutdown.llama_server.lock().await;
     if let Some(mut child) = llama_server.take() {
-        println!("🔪 Stopping llama-server...");
-        let _ = child.kill();
-        let _ = child.wait();
+        info!("Stopping llama-server...");
+        if let Err(e) = child.kill() {
+            warn!("Error killing llama-server: {}", e);
+        }
+        match child.wait() {
+            Ok(status) => info!("llama-server exited with status: {}", status),
+            Err(e) => warn!("Error waiting for llama-server: {}", e),
+        }
     }
     drop(llama_server);
-    
-    let _ = server_task.await;
-    println!("👋 Indian Languages Translation Service stopped");
+
+    match server_task.await {
+        Ok(_) => info!("HTTP server stopped"),
+        Err(e) => warn!("Error stopping HTTP server: {}", e),
+    }
+
+    info!("👋 Service stopped gracefully");
     Ok(())
 }
