@@ -469,9 +469,14 @@ fn get_all_supported_languages() -> Vec<String> {
 // ============================================================================
 
 fn create_indian_language_prompt(text: &str, target_lang: &str, config: &IndianLanguageConfig) -> String {
+    // We explicitly tell the model NOT to use quotes and to provide only the text.
     format!(
-        "Translate this English text to {}: \"{}\"\n\n{}:",
-        target_lang, text, target_lang
+        "Task: Translate English to {lang}\n\
+         Rules: Provide only the {lang} translation. No quotes. No explanations.\n\
+         English: {text}\n\
+         {lang}:",
+        lang = target_lang,
+        text = text.trim()
     )
 }
 
@@ -479,78 +484,33 @@ fn create_indian_language_prompt(text: &str, target_lang: &str, config: &IndianL
 // TRANSLATION CLEANING
 // ============================================================================
 
-fn clean_indian_translation(text: String, target_lang: &str, config: &IndianLanguageConfig) -> String {
+fn clean_indian_translation(text: String, target_lang: &str, _config: &IndianLanguageConfig) -> String {
+    // 1. Initial trim and remove common "English-style" artifacts
     let mut cleaned = text.trim().to_string();
 
-    let target_lang_prefix = format!("{}:", target_lang);
-    let native_name_prefix = format!("{}:", config.native_name);
-
-    let prefixes_to_remove = vec![
-        "We need to translate",
-        "The translation is",
-        "Here is the translation",
-        "Translation:",
-        "Answer:",
-        "Output:",
-        "Response:",
-        &target_lang_prefix,
-        &native_name_prefix,
-        "Here is",
-        "Here's",
-        "Sure!",
-        "Certainly!",
-        "Of course!",
-        "The English text:",
-        "English text:",
-    ];
-
-    // Keep removing prefixes until we find the actual translation
-    loop {
-        let mut found_prefix = false;
-        for prefix in &prefixes_to_remove {
-            if cleaned.to_lowercase().starts_with(&prefix.to_lowercase()) {
-                cleaned = cleaned[prefix.len()..].trim().to_string();
-                cleaned = cleaned.trim_start_matches(':').trim().to_string();
-                cleaned = cleaned.trim_start_matches('"').trim().to_string();
-                found_prefix = true;
-                break;
-            }
-        }
-        if !found_prefix {
-            break;
-        }
+    // 2. Remove the target language prefix if the model repeated it (e.g., "Hindi: ...")
+    let lang_prefix = format!("{}:", target_lang);
+    if cleaned.to_lowercase().starts_with(&lang_prefix.to_lowercase()) {
+        cleaned = cleaned[lang_prefix.len()..].trim().to_string();
     }
 
-    // Remove everything after the first occurrence of stop patterns
-    let stop_patterns = vec![
-        "English text:",
-        "The English text:",
-        "Original text:",
-        "Source text:",
-        "\n\nEnglish:",
-        "\n\n\"",
-        "\" to ",
-    ];
+    // 3. Handle the "Quote Mirroring" issue
+    // This removes leading/trailing quotes of any kind (Standard, Smart, or Backticks)
+    cleaned = cleaned
+        .trim_matches(|c: char| c == '"' || c == '\'' || c == '`' || c == '“' || c == '”')
+        .trim()
+        .to_string();
 
-    for pattern in &stop_patterns {
-        if let Some(pos) = cleaned.find(pattern) {
-            cleaned = cleaned[..pos].trim().to_string();
-            break;
-        }
-    }
-
-    // Clean up quotes and extra punctuation
-    cleaned = cleaned.trim_matches('"').trim_matches('\'').trim().to_string();
-
-    // Take only the first line if there are multiple lines
+    // 4. Stop at the first newline or common separator
+    // Models often add "Meaning: ..." or "Note: ..." on new lines
     if let Some(first_line) = cleaned.lines().next() {
         cleaned = first_line.trim().to_string();
     }
 
-    // Validate result
-    if cleaned.is_empty() || cleaned.len() < 3 {
-        warn!("Translation too short for {}: '{}'", target_lang, cleaned);
-        return format!("Error: Translation failed for {}", target_lang);
+    // 5. Remove any trailing English explanatory text 
+    // Sometimes models do: "नमस्ते (Hello)" - we want to strip the bracketed part
+    if let Some(pos) = cleaned.find(" (") {
+        cleaned = cleaned[..pos].trim().to_string();
     }
 
     cleaned
