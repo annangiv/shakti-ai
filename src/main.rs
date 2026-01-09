@@ -25,6 +25,15 @@ struct TranslateResponse {
     warnings: Option<Vec<String>>,
 }
 
+#[derive(Deserialize)] 
+struct ParseProfileRequest { 
+    text: String
+} 
+#[derive(Serialize)] 
+struct ParseProfileResponse { 
+    profile: serde_json::Value
+}
+
 #[derive(Serialize)]
 struct HealthResponse {
     status: String,
@@ -480,6 +489,51 @@ fn create_indian_language_prompt(text: &str, target_lang: &str, config: &IndianL
     )
 }
 
+fn create_matrimony_prompt(text: &str) -> String {
+    format!(
+        "You are an information extraction engine.
+
+Return ONLY valid JSON.
+No comments. No explanations. No assumptions.
+
+{{
+  \"surname\": \"\",
+  \"full_name\": \"\",
+  \"gender\": \"\",
+  \"date_of_birth\": \"\",
+  \"time_of_birth\": \"\",
+  \"place_of_birth\": \"\",
+  \"star\": \"\",
+  \"padam\": \"\",
+  \"gothram\": \"\",
+  \"sect\": \"\",
+  \"height\": \"\",
+  \"education\": \"\",
+  \"job_title\": \"\",
+  \"job_location\": \"\",
+  \"salary\": \"\",
+  \"marital_status\": \"\",
+  \"visa_status\": \"\",
+  \"father_name\": \"\",
+  \"father_profession\": \"\",
+  \"mother_name\": \"\",
+  \"mother_profession\": \"\",
+  \"parents_location\": \"\",
+  \"phone_numbers\": [],
+  \"requirements\": \"\",
+  \"provided_by\": \"\",
+  \"raw_text\": \"\"
+}}
+
+Extract the fields from the following text:
+
+{text}
+",
+        text = text.trim()
+    )
+}
+
+
 // ============================================================================
 // TRANSLATION CLEANING
 // ============================================================================
@@ -799,6 +853,70 @@ async fn clear_cache(data: web::Data<AppState>) -> impl Responder {
     }))
 }
 
+#[post("/parse_profile")]
+async fn parse_profile(
+    req: web::Json<ParseProfileRequest>,
+    data: web::Data<AppState>,
+) -> impl Responder {
+    if req.text.trim().is_empty() {
+        return HttpResponse::BadRequest().json(ErrorResponse {
+            error: "Text cannot be empty".to_string(),
+            details: None,
+        });
+    }
+
+    let prompt = create_matrimony_prompt(&req.text);
+
+    let llama_req = LlamaRequest {
+        prompt,
+        temperature: 0.0,
+        n_predict: 800,
+        stop: vec![],
+        stream: false,
+    };
+
+    let response = match data
+        .http_client
+        .post(format!("{}/completion", data.server_url))
+        .json(&llama_req)
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(e) => {
+            return HttpResponse::InternalServerError().json(ErrorResponse {
+                error: "Model request failed".to_string(),
+                details: Some(e.to_string()),
+            })
+        }
+    };
+
+    let llama_output: LlamaResponse = match response.json().await {
+        Ok(v) => v,
+        Err(e) => {
+            return HttpResponse::InternalServerError().json(ErrorResponse {
+                error: "Failed to parse model response".to_string(),
+                details: Some(e.to_string()),
+            })
+        }
+    };
+
+    let parsed_json: serde_json::Value = match serde_json::from_str(&llama_output.content) {
+        Ok(v) => v,
+        Err(e) => {
+            return HttpResponse::InternalServerError().json(ErrorResponse {
+                error: "Model did not return valid JSON".to_string(),
+                details: Some(e.to_string()),
+            })
+        }
+    };
+
+    HttpResponse::Ok().json(ParseProfileResponse {
+        profile: parsed_json,
+    })
+}
+
+
 // ============================================================================
 // LLAMA SERVER MANAGEMENT
 // ============================================================================
@@ -952,6 +1070,7 @@ async fn main() -> std::io::Result<()> {
             .app_data(app_state.clone())
             .app_data(web::JsonConfig::default().limit(1024 * 1024)) // 1MB limit
             .service(translate)
+            .service(parse_profile)
             .service(health)
             .service(clear_cache)
     })
@@ -965,6 +1084,7 @@ async fn main() -> std::io::Result<()> {
 
     info!("✅ Service ready! Endpoints:");
     info!("   POST   /translate");
+    info!("   POST   /profile-parser");
     info!("   GET    /health");
     info!("   POST   /cache/clear");
 
