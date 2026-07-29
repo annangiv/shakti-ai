@@ -1,6 +1,6 @@
-# Indian Languages Translation Service
+# Shakti AI
 
-A production-ready, high-performance translation service supporting 26+ Indian languages powered by llama.cpp.
+A production-ready, high-performance translation service supporting 26+ Indian languages, built in Rust (Actix) and powered by llama.cpp.
 
 ## Features
 
@@ -320,7 +320,7 @@ cargo test
 
 ```bash
 cargo build --release
-# Binary at: target/release/indian-language-translation
+# Binary at: target/release/shakti-ai
 ```
 
 ## Production Deployment
@@ -331,14 +331,14 @@ Create `/etc/systemd/system/translation.service`:
 
 ```ini
 [Unit]
-Description=Indian Languages Translation Service
+Description=Shakti AI - Indian languages translation service
 After=network.target
 
 [Service]
 Type=simple
 User=translation
 WorkingDirectory=/opt/translation
-ExecStart=/opt/translation/target/release/indian-language-translation
+ExecStart=/opt/translation/target/release/shakti-ai
 Restart=always
 RestartSec=10
 StandardOutput=journal
@@ -365,11 +365,11 @@ RUN cargo build --release
 
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y libssl3 ca-certificates
-COPY --from=builder /app/target/release/indian-language-translation /usr/local/bin/
+COPY --from=builder /app/target/release/shakti-ai /usr/local/bin/
 COPY --from=builder /app/build /opt/build
 COPY --from=builder /app/models /opt/models
 WORKDIR /opt
-CMD ["indian-language-translation"]
+CMD ["shakti-ai"]
 ```
 
 ### Reverse Proxy (nginx)
@@ -396,14 +396,16 @@ server {
 
 ## License
 
-[Your License Here]
+MIT — see [LICENSE](./LICENSE).
 
 ## Contributing
 
-[Your Contribution Guidelines Here]
+Issues and pull requests are welcome.
 
 ## Support
 
-For issues or questions:
-- GitHub Issues: [Your Repo]
-- Email: [Your Email]
+For issues or questions, open a [GitHub issue](https://github.com/annangiv/shakti-ai/issues).
+
+---
+
+Built and maintained by [@annangiv](https://github.com/annangiv).
