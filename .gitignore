@@ -1,2 +1,6 @@
 /target
 /models
+/build
+/logs
+/backups
+.DS_Store
