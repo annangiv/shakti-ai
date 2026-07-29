@@ -918,8 +918,26 @@ async fn parse_profile(
 
 
 // ============================================================================
-// LLAMA SERVER MANAGEMENT
+// CONFIGURATION & LLAMA SERVER MANAGEMENT
 // ============================================================================
+
+fn load_dotenv() {
+    if let Ok(content) = std::fs::read_to_string(".env") {
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(pos) = line.find('=') {
+                let key = line[..pos].trim();
+                let val = line[pos + 1..].trim();
+                // strip quotes if present
+                let val = val.trim_matches(|c| c == '"' || c == '\'');
+                std::env::set_var(key, val);
+            }
+        }
+    }
+}
 
 async fn check_llama_server_health(url: &str, client: &reqwest::Client) -> bool {
     match timeout(
@@ -934,11 +952,29 @@ async fn check_llama_server_health(url: &str, client: &reqwest::Client) -> bool 
 }
 
 async fn start_llama_server_for_indian_languages() -> Result<Child, std::io::Error> {
-    info!("Starting llama-server optimized for Indian languages...");
+    info!("Starting llama-server with configured parameters...");
+
+    // Dynamic config from env vars with reasonable defaults for laptop deployment
+    let model_path = std::env::var("MODEL_PATH")
+        .unwrap_or_else(|_| "models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf".to_string());
+    
+    let threads = std::env::var("LLAMA_THREADS")
+        .unwrap_or_else(|_| "4".to_string());
+        
+    let gpu_layers = std::env::var("LLAMA_GPU_LAYERS")
+        .unwrap_or_else(|_| "99".to_string());
+        
+    let context_size = std::env::var("LLAMA_CONTEXT_SIZE")
+        .unwrap_or_else(|_| "8192".to_string());
+        
+    let batch_size = std::env::var("LLAMA_BATCH_SIZE")
+        .unwrap_or_else(|_| "512".to_string());
+        
+    let llama_port = std::env::var("LLAMA_PORT")
+        .unwrap_or_else(|_| "8081".to_string());
 
     // Check if model file exists
-    let model_path = "models/gpt-oss-20b-Q8_0.gguf";
-    if !std::path::Path::new(model_path).exists() {
+    if !std::path::Path::new(&model_path).exists() {
         error!("Model file not found: {}", model_path);
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -956,27 +992,32 @@ async fn start_llama_server_for_indian_languages() -> Result<Child, std::io::Err
         ));
     }
 
+    info!("Spawning llama-server: model={}, threads={}, gpu_layers={}, context_size={}, batch_size={}, port={}", 
+        model_path, threads, gpu_layers, context_size, batch_size, llama_port);
+
     let child = Command::new(binary_path)
         .args(&[
             "-m",
-            model_path,
+            &model_path,
             "-t",
-            "12", // CPU threads
+            &threads,
             "-c",
-            "12288", // Large context for complex Indian scripts
+            &context_size,
             "-n",
-            "3072", // More tokens for Indian languages
+            "3072", // Max tokens to predict
             "--host",
             "0.0.0.0",
             "--port",
-            "8081",
+            &llama_port,
             "--parallel",
-            "5", // Fewer parallel requests, more memory per request
+            "3", // Fewer parallel requests for laptop memory safety
             "--cont-batching",
             "--ctx-size",
-            "12288", // Large context window
+            &context_size,
             "--batch-size",
-            "256", // Smaller batches for stability
+            &batch_size,
+            "-ngl",
+            &gpu_layers, // Add GPU layers support for Metal/CUDA acceleration
             "--cache-type-k",
             "f16", // Memory optimization
             "--cache-type-v",
@@ -996,16 +1037,18 @@ async fn start_llama_server_for_indian_languages() -> Result<Child, std::io::Err
         .build()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
+    let health_url = format!("http://localhost:{}", llama_port);
+
     // Wait for server to be ready
     for i in 1..=40 {
         sleep(Duration::from_secs(3)).await;
 
-        if check_llama_server_health("http://localhost:8081", &client).await {
-            info!("llama-server ready for Indian language processing!");
+        if check_llama_server_health(&health_url, &client).await {
+            info!("llama-server ready for translation processing!");
             return Ok(child);
         }
 
-        info!("Attempt {}/40: Waiting for server...", i);
+        info!("Attempt {}/40: Waiting for server at {}...", i, health_url);
     }
 
     Err(std::io::Error::new(
@@ -1020,6 +1063,9 @@ async fn start_llama_server_for_indian_languages() -> Result<Child, std::io::Err
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
+    // Load config from local .env if present
+    load_dotenv();
+
     // Initialize tracing
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
@@ -1034,7 +1080,7 @@ async fn main() -> std::io::Result<()> {
         get_all_supported_languages().join(", ")
     );
 
-    // Start llama-server with proper error handling
+    // Start llama-server with dynamic config
     let server_process = match start_llama_server_for_indian_languages().await {
         Ok(process) => process,
         Err(e) => {
@@ -1052,18 +1098,28 @@ async fn main() -> std::io::Result<()> {
         .build()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
+    let app_port = std::env::var("APP_PORT")
+        .unwrap_or_else(|_| "8080".to_string())
+        .parse::<u16>()
+        .unwrap_or(8080);
+
+    let llama_port = std::env::var("LLAMA_PORT")
+        .unwrap_or_else(|_| "8081".to_string());
+
+    let server_url = format!("http://localhost:{}", llama_port);
+
     // Create shared state
     let app_state = web::Data::new(AppState {
         llama_server: Arc::new(Mutex::new(Some(server_process))),
-        request_semaphore: Arc::new(Semaphore::new(1)), // Allow 3 concurrent translations
+        request_semaphore: Arc::new(Semaphore::new(1)), // Allow 1 concurrent translation
         translation_cache: Arc::new(TranslationCache::new(1000)), // Cache up to 1000 entries
         http_client,
-        server_url: "http://localhost:8081".to_string(),
+        server_url,
     });
 
     let state_for_shutdown = app_state.clone();
 
-    info!("🌐 Starting HTTP server on 0.0.0.0:8080");
+    info!("🌐 Starting HTTP server on 0.0.0.0:{}", app_port);
 
     let http_server = HttpServer::new(move || {
         App::new()
@@ -1074,7 +1130,7 @@ async fn main() -> std::io::Result<()> {
             .service(health)
             .service(clear_cache)
     })
-    .bind(("0.0.0.0", 8080))?
+    .bind(("0.0.0.0", app_port))?
     .workers(4) // Use 4 worker threads
     .shutdown_timeout(30) // 30 second graceful shutdown
     .run();
