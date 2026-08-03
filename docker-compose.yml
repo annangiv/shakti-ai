@@ -40,10 +40,25 @@ services:
     
     container_name: shakti-ai
 
-    # Wait for the model download to finish successfully before booting
+    # service_started (not service_completed_successfully) so `docker compose up`
+    # returns as soon as the containers launch instead of blocking on the download.
     depends_on:
       model-downloader:
-        condition: service_completed_successfully
+        condition: service_started
+
+    # The download runs in the background, so wait for the model here instead.
+    # The downloader writes to <file>.part and renames, so the file only appears
+    # once it is complete. exec keeps PID 1 as the Rust binary so SIGTERM still
+    # reaches it and shutdown_timeout works.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        while [ ! -f "$${MODEL_PATH}" ]; do
+          echo "waiting for model download: $${MODEL_PATH}"
+          sleep 15
+        done
+        echo "model present, starting shakti-ai"
+        exec ./shakti-ai
 
     ports:
       - "8080:8080"
@@ -63,15 +78,21 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 120s  # Give time for model loading + llama-server startup
+      # Long, because on a cold start this now covers the background model
+      # download too. Failures inside start_period don't mark the container
+      # unhealthy, so this just stops `docker ps` lying while it downloads.
+      start_period: 1800s
     
     deploy:
       resources:
         limits:
-          cpus: '12'      # Match llama-server thread count
+          # Must not exceed the CPUs Docker Desktop gives its VM (docker info | NCPU).
+          # 8 = this host's performance cores, matching LLAMA_THREADS below and
+          # leaving the 2 efficiency cores to the host.
+          cpus: '8'
           memory: 12G     # Prevent OOM
         reservations:
-          cpus: '8'       # Minimum guaranteed
+          cpus: '4'       # Minimum guaranteed
           memory: 8G
     
     environment:
