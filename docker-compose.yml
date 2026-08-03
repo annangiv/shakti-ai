@@ -1,4 +1,35 @@
 services:
+  # ==========================================================================
+  # Downloads the GGUF into ./models before shakti-ai starts.
+  # Runs once, exits, and is skipped on later starts if the file is present.
+  # Override the model by setting MODEL_REPO / MODEL_FILE in .env
+  # ==========================================================================
+  model-downloader:
+    image: curlimages/curl:latest
+    container_name: shakti-model-downloader
+    user: "0:0"  # needs write access to the bind-mounted ./models dir
+    volumes:
+      - ./models:/models:rw
+    environment:
+      - MODEL_REPO=${MODEL_REPO:-unsloth/gemma-4-E4B-it-GGUF}
+      - MODEL_FILE=${MODEL_FILE:-gemma-4-E4B-it-Q4_K_M.gguf}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        if [ -f "/models/$${MODEL_FILE}" ]; then
+          echo "Model already present: $${MODEL_FILE} ($(du -h /models/$${MODEL_FILE} | cut -f1))"
+          exit 0
+        fi
+        echo "Downloading $${MODEL_FILE} from $${MODEL_REPO}..."
+        curl -fL --retry 5 --retry-delay 5 --retry-connrefused -C - \
+          -o "/models/$${MODEL_FILE}.part" \
+          "https://huggingface.co/$${MODEL_REPO}/resolve/main/$${MODEL_FILE}"
+        mv "/models/$${MODEL_FILE}.part" "/models/$${MODEL_FILE}"
+        echo "Download complete: $${MODEL_FILE}"
+    networks:
+      - shakti-network
+
   shakti-ai:
     build:
       context: .
@@ -8,10 +39,15 @@ services:
         BUILDKIT_INLINE_CACHE: 1
     
     container_name: shakti-ai
-    
+
+    # Wait for the model download to finish successfully before booting
+    depends_on:
+      model-downloader:
+        condition: service_completed_successfully
+
     ports:
       - "8080:8080"
-    
+
     volumes:
       # Persist models to avoid re-downloading
       - ./models:/app/models:rw
@@ -42,12 +78,17 @@ services:
       # Logging
       - RUST_LOG=info
       - RUST_BACKTRACE=1
-      
-      # Optional: Add these if you want more control
-      # - LLAMA_SERVER_PORT=8081
-      # - SHAKTI_AI_PORT=8080
-      # - MAX_CACHE_SIZE=1000
-      # - MAX_CONCURRENT_REQUESTS=3
+
+      # Model — must match MODEL_FILE used by model-downloader above
+      - MODEL_PATH=/app/models/${MODEL_FILE:-gemma-4-E4B-it-Q4_K_M.gguf}
+
+      # llama-server tuning (this image is a CPU-only build, so no GPU offload)
+      - LLAMA_THREADS=8
+      - LLAMA_GPU_LAYERS=0
+      - LLAMA_CONTEXT_SIZE=8192
+      - LLAMA_BATCH_SIZE=512
+      - LLAMA_PORT=8081
+      - APP_PORT=8080
     
     # Security options
     security_opt:

@@ -1,5 +1,9 @@
 # Rust build artifacts
 target/
+
+# Vendored llama.cpp binaries — no longer copied into the image; the Dockerfile
+# fetches an arch-matched release build instead (see the "llama" stage).
+build/
 **/*.rs.bk
 *.pdb
 
@@ -49,9 +53,9 @@ tmp/
 temp/
 *.tmp
 
-# Large model files (should be mounted as volume)
-# Uncomment if you don't want models in the image
-# models/*.gguf
+# Large model files (mounted as a volume, never baked into the image)
+models/*.gguf
+models/*.gguf.part
 
 # Database (should be mounted as volume)
 *.db
